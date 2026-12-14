@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+
+import base64
+import struct
+import subprocess
+import sys
+
+PROVIDERS = {
+    "ru": [
+        ("Yandex Primary",
+         "common.dot.dns.yandex.net",
+         "77.88.8.8"),
+        ("Yandex Secondary",
+         "common.dot.dns.yandex.net",
+         "77.88.8.1"),
+    ],
+    "nl": [
+        ("Cloudflare",
+         "cloudflare-dns.com",
+         "1.1.1.1"),
+        ("Quad9 Unfiltered",
+         "dns10.quad9.net",
+         "9.9.9.10"),
+    ]
+}
+
+if len(sys.argv) != 2 or sys.argv[1] not in PROVIDERS:
+    sys.exit("Usage: vpn-doh-check {ru|nl}")
+
+role = sys.argv[1]
+domain = "ya.ru" if role == "ru" else "example.com"
+
+def query(host, ip, domain, qtype=1):
+    header = struct.pack("!6H", 0, 0x0100, 1, 0, 0, 0)
+    name = b"".join(
+        bytes([len(x)]) + x.encode()
+        for x in domain.split(".")
+    ) + b"\x00"
+
+    packet = header + name + struct.pack("!HH", qtype, 1)
+    encoded = base64.urlsafe_b64encode(packet).decode().rstrip("=")
+
+    result = subprocess.run([
+        "curl", "-q", "-4", "-fsS", "--http2",
+        "--noproxy", "*",
+        "--connect-timeout", "5",
+        "--max-time", "10",
+        "--resolve", f"{host}:443:{ip}",
+        "-H", "Accept: application/dns-message",
+        "-w", "\n%{http_code}|%{time_total}|%{remote_ip}|%{content_type}",
+        f"https://{host}/dns-query?dns={encoded}"
+    ], capture_output=True)
+
+    if result.returncode:
+        print("FAIL:", result.stderr.decode().strip())
+        return False
+
+    try:
+        body, meta = result.stdout.rsplit(b"\n", 1)
+        http, elapsed, remote, mime = meta.decode().split("|")
+
+        ident, flags, qd, an, ns, ar = struct.unpack(
+            "!6H", body[:12]
+        )
+
+        rcode = flags & 15
+        valid = (
+            http == "200"
+            and remote == ip
+            and mime.split(";")[0].strip().lower()
+                == "application/dns-message"
+            and ident == 0
+            and bool(flags & 0x8000)
+            and rcode == 0
+            and an > 0
+        )
+
+        print(
+            f"{'PASS' if valid else 'FAIL'} | "
+            f"HTTP={http} | RCODE={rcode} | "
+            f"Answers={an} | "
+            f"{float(elapsed)*1000:.0f} ms | "
+            f"IP={remote}"
+        )
+        return valid
+
+    except Exception as e:
+        print("FAIL: invalid DNS response:", e)
+        return False
+
+print(f"=== DoH CHECK: {role.upper()} ===")
+print(f"Test domain: {domain}")
+
+passed = 0
+total = 0
+
+for label, host, ip in PROVIDERS[role]:
+    print(f"\n=== {label}: {ip} ===")
+
+    for i in range(1, 4):
+        print(f"Round {i}: ", end="", flush=True)
+        passed += int(query(host, ip, domain))
+        total += 1
+
+print(f"\nRESULT: {passed}/{total} passed")
+sys.exit(0 if passed == total else 1)

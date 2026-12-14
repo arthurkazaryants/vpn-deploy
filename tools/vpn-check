@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Read-only VPN health checks. No secrets or client names in output."""
+import json
+import os
+import subprocess as sp
+import sys
+from pathlib import Path
+
+XRAY = "ghcr.io/xtls/xray-core@sha256:ceabeac03a89d991d2a247361825c1d1d2e9c91cd5dc010f298c7dc0c2f325c9"
+MOSDNS = "sha256:e649f541891ad8ec763552d5264f6f57154ab1cfe2791844589bfb23c6b11d3b"
+UNIT = "ru-vpn-mosdns.service"
+GUARD = ["embedded-resolver", "ru-doh", "nl-socks", "dns-udp-reply", "dns-tcp-reply", "deny-other-v4-v6"]
+
+
+def require(ok, msg):
+    if not ok:
+        raise RuntimeError(msg)
+
+
+def run(*args, timeout=25):
+    p = sp.run(args, capture_output=True, text=True, timeout=timeout)
+    require(p.returncode == 0, "command failed: " + args[0] + " " + args[1])
+    return p.stdout.strip()
+
+
+def inspect(name):
+    return json.loads(run("docker", "inspect", "--type=container", name))[0]
+
+
+def layout(root=Path("/opt")):
+    base = root / "xray/.mosdns-deploy"
+    if (base / "production.json").is_file():
+        configs = [p for p in (base / "xray-config/vless.json", base / "xray.json") if p.is_file()]
+        require(len(configs) == 1, "missing or ambiguous Gateway config")
+        return "gateway", "xray", configs[0], base
+    configs = [(name, root / name / "config/vless.json") for name in ("xray", "xray-test")]
+    configs = [(name, p) for name, p in configs if p.is_file()]
+    require(len(configs) == 1, "missing or ambiguous Standalone config")
+    name, config = configs[0]
+    return "standalone", name, config, None
+
+
+def hardening(d, uid, restart):
+    h = d["HostConfig"]
+    require(d["State"]["Running"] and d["State"]["Pid"] > 1, "container not running")
+    require(d["Config"]["User"] == f"{uid}:65532" and h["ReadonlyRootfs"]
+            and "ALL" in (h.get("CapDrop") or []) and not h.get("CapAdd")
+            and not h.get("Privileged") and h["RestartPolicy"]["Name"] == restart
+            and any(v in ("no-new-privileges:true", "no-new-privileges=true")
+                    for v in (h.get("SecurityOpt") or [])), "container hardening mismatch")
+
+
+def names(records):
+    result = {r["email"] for r in records}
+    require(len(result) == len(records), "duplicate client names")
+    return result
+
+
+def policy(values):
+    return {"domain:xn--p1ai" if v.lower() == "domain:рф" else v.lower() for v in values}
+
+
+def nsid(pid):
+    s = os.stat(f"/proc/{pid}/ns/net")
+    return s.st_dev, s.st_ino
+
+
+def guard_present(obj):
+    rules = [v["rule"] for v in obj["nftables"] if "rule" in v]
+    return [r.get("comment") for r in rules] == GUARD
+
+
+def check():
+    role, name, config, base = layout()
+    print("Role:", role, flush=True)
+    require(run("systemctl", "is-active", "docker.service") == "active", "Docker inactive")
+    require(run("systemctl", "is-enabled", "docker.service") == "enabled", "Docker autostart disabled")
+    x = inspect(name)
+    hardening(x, 65532, "no" if base else "unless-stopped")
+    require(x["Config"]["Image"] == XRAY and x["Image"] == run("docker", "image", "inspect", "-f", "{{.Id}}", XRAY), "Xray image mismatch")
+    legacy = base and config.name == "xray.json"
+    target = "/etc/xray/vless-mosdns.json" if legacy else "/usr/local/etc/xray"
+    source = config if legacy else config.parent
+    mounts = [m for m in x["Mounts"] if m["Destination"] == target]
+    require(len(mounts) == 1 and mounts[0]["Type"] == "bind" and not mounts[0]["RW"]
+            and Path(mounts[0]["Source"]).resolve() == source.resolve(), "Xray config mount mismatch")
+    path = target if legacy else target + "/vless.json"
+    require(x["Config"]["Cmd"] == ["run", "-config", path], "unexpected Xray command")
+    cfg = json.loads(config.read_text())
+    inbound = next(i for i in cfg["inbounds"] if i.get("tag") == "vless-in")
+    disk = names(inbound["settings"]["clients"])
+    live = names(json.loads(run("docker", "exec", x["Id"], "/usr/local/bin/xray", "api", "inbounduser", "--server=127.0.0.1:10085", "-tag=vless-in"))["users"])
+    require(disk == live, "runtime/persistent client names mismatch")
+    print(f"PASS: Xray image, hardening, mount and client names ({len(disk)})", flush=True)
+    if base:
+        require(run("systemctl", "is-active", UNIT) == "active" and run("systemctl", "is-enabled", UNIT) == "enabled", "Gateway unit inactive or disabled")
+        m = inspect("mosdns")
+        hardening(m, 65531, "no")
+        require(m["Image"] == MOSDNS, "Mosdns image mismatch")
+        xp, mp = x["State"]["Pid"], m["State"]["Pid"]
+        with open(f"/proc/{xp}/ns/net", "rb") as fd:
+            st = os.fstat(fd.fileno())
+            ident = st.st_dev, st.st_ino
+            require(ident == nsid(mp) and ident != nsid("self"), "Gateway namespace mismatch")
+            ns = f"/proc/{os.getpid()}/fd/{fd.fileno()}"
+            obj = json.loads(run("nsenter", "--net=" + ns, "nft", "-j", "list", "table", "inet", "mosdns_poc"))
+            require(guard_present(obj), "Gateway guard rule markers mismatch")
+            direct = policy(v for r in cfg["routing"]["rules"] if r.get("outboundTag") == "direct" for v in r.get("domain", []))
+            require(direct == policy((base / "ru-domains.txt").read_text().splitlines()), "Gateway domain policy mismatch")
+            print("PASS: Gateway unit, namespace, guard markers and domain policy", flush=True)
+            for domain in ("ya.ru", "example.com"):
+                for transport in ("udp", "tcp"):
+                    run("nsenter", "--net=" + ns, "python3", str(base / "deploy.py"), "dns-worker", domain, "10554", transport)
+            print("PASS: Mosdns loopback DNS probes (UDP/TCP, both policies)", flush=True)
+        current = inspect("mosdns")
+        require(current["Id"] == m["Id"] and current["State"]["Pid"] == mp and current["State"]["Running"], "Mosdns changed during check; retry")
+    current = inspect(name)
+    require(current["Id"] == x["Id"] and current["State"]["Pid"] == x["State"]["Pid"] and current["State"]["Running"], "Xray changed during check; retry")
+    print("PASS: local health checks. External client, routing and failover acceptance are separate.")
+
+
+if __name__ == "__main__":
+    try:
+        require(os.geteuid() == 0, "root required")
+        require(len(sys.argv) == 1, "Usage: vpn-check")
+        check()
+    except RuntimeError as e:
+        sys.exit("FAIL: " + str(e))
+    except Exception as e:
+        sys.exit("FAIL: " + type(e).__name__ + "; inspect local state")

@@ -1,0 +1,127 @@
+{
+  "log": {
+    "level": "info"
+  },
+  "plugins": [
+    {
+      "tag": "yandex1",
+      "type": "forward",
+      "args": {
+        "concurrent": 1,
+        "upstreams": [
+          {
+            "addr": "https://common.dot.dns.yandex.net/dns-query",
+            "dial_addr": "77.88.8.8:443",
+            "enable_http3": false,
+            "insecure_skip_verify": false
+          }
+        ]
+      }
+    },
+    {
+      "tag": "yandex2",
+      "type": "forward",
+      "args": {
+        "concurrent": 1,
+        "upstreams": [
+          {
+            "addr": "https://common.dot.dns.yandex.net/dns-query",
+            "dial_addr": "77.88.8.1:443",
+            "enable_http3": false,
+            "insecure_skip_verify": false
+          }
+        ]
+      }
+    },
+    {
+      "tag": "cloudflare",
+      "type": "forward",
+      "args": {
+        "concurrent": 1,
+        "upstreams": [
+          {
+            "addr": "https://cloudflare-dns.com/dns-query",
+            "dial_addr": "1.1.1.1:443",
+            "enable_http3": false,
+            "insecure_skip_verify": false,
+            "socks5": "127.0.0.1:10891"
+          }
+        ]
+      }
+    },
+    {
+      "tag": "quad9",
+      "type": "forward",
+      "args": {
+        "concurrent": 1,
+        "upstreams": [
+          {
+            "addr": "https://dns10.quad9.net/dns-query",
+            "dial_addr": "9.9.9.10:443",
+            "enable_http3": false,
+            "insecure_skip_verify": false,
+            "socks5": "127.0.0.1:10891"
+          }
+        ]
+      }
+    },
+    {
+      "tag": "ru_fallback",
+      "type": "fallback",
+      "args": {
+        "primary": "yandex1",
+        "secondary": "yandex2",
+        "threshold": 1500,
+        "always_standby": false
+      }
+    },
+    {
+      "tag": "global_fallback",
+      "type": "fallback",
+      "args": {
+        "primary": "cloudflare",
+        "secondary": "quad9",
+        "threshold": 1500,
+        "always_standby": false
+      }
+    },
+    {
+      "tag": "ru_sequence",
+      "type": "sequence",
+      "args": [
+        {
+          "exec": "$ru_fallback"
+        }
+      ]
+    },
+    {
+      "tag": "main",
+      "type": "sequence",
+      "args": [
+        {
+          "matches": "qname &/etc/mosdns/ru-domains.txt",
+          "exec": "goto ru_sequence"
+        },
+        {
+          "exec": "$global_fallback"
+        }
+      ]
+    },
+    {
+      "tag": "udp_listener",
+      "type": "udp_server",
+      "args": {
+        "entry": "main",
+        "listen": "127.0.0.1:10554"
+      }
+    },
+    {
+      "tag": "tcp_listener",
+      "type": "tcp_server",
+      "args": {
+        "entry": "main",
+        "listen": "127.0.0.1:10554"
+      }
+    }
+  ]
+}

@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+import copy
+import fcntl
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+
+TAG = "vless-in"
+API = "127.0.0.1:10085"
+MOUNT = "/usr/local/etc/xray"
+
+
+def fail(message):
+    sys.exit("ERROR: " + message)
+
+
+def layout(root=Path("/opt")):
+    base = root / "xray"
+    if (base / ".mosdns-deploy/production.json").is_file():
+        config = base / ".mosdns-deploy/xray-config/vless.json"
+        if not config.is_file():
+            fail("Gateway config layout not migrated; no changes made")
+        return base, config, "xray", "gateway"
+    options = [(base, "xray"), (root / "xray-test", "xray-test")]
+    found = [(p, p / "config/vless.json", name, "standalone")
+             for p, name in options if (p / "config/vless.json").is_file()]
+    if len(found) != 1:
+        fail("Missing or ambiguous Standalone layout")
+    return found[0]
+
+
+def docker(*args):
+    return subprocess.check_output(["docker", *args], text=True,
+                                   stderr=subprocess.PIPE, timeout=30)
+
+
+class Users:
+    def __init__(self, base, config, container, role):
+        self.base, self.config, self.container, self.role = base, config, container, role
+        d = json.loads(docker("inspect", "--type=container", container))[0]
+        mounts = [m for m in d["Mounts"] if m["Destination"] == MOUNT]
+        if (not d["State"]["Running"] or len(mounts) != 1
+                or mounts[0]["Type"] != "bind" or mounts[0]["RW"]
+                or Path(mounts[0]["Source"]).resolve() != config.parent.resolve()
+                or any(m["Destination"].startswith(MOUNT + "/") for m in d["Mounts"])
+                or d["Config"]["Cmd"] != ["run", "-config", MOUNT + "/vless.json"]):
+            fail("Unexpected live Xray config mount or command; no changes made")
+        self.cid = d["Id"]
+
+    def run(self, *args):
+        return docker("exec", self.cid, "/usr/local/bin/xray", *args)
+
+    def api(self, command, *args):
+        return self.run("api", command, "--server=" + API, *args)
+
+    def runtime_users(self):
+        result = json.loads(self.api("inbounduser", "-tag=" + TAG))
+        users = result.get("users", [])
+        names = {u["email"] for u in users}
+        if len(names) != len(users):
+            raise RuntimeError("duplicate runtime users")
+        return names
+
+    def write_candidate(self, data):
+        fd, name = tempfile.mkstemp(prefix=".vpn-user-", suffix=".json",
+                                    dir=self.config.parent)
+        p = Path(name)
+        try:
+            with os.fdopen(fd, "w") as f:
+                os.fchown(f.fileno(), 0, 65532)
+                os.fchmod(f.fileno(), 0o640)
+                json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            return p
+        except BaseException:
+            p.unlink(missing_ok=True)
+            raise
+
+    def persist(self, data):
+        p = self.write_candidate(data)
+        try:
+            self.run("run", "-test", "-config", MOUNT + "/" + p.name)
+            os.replace(p, self.config)
+            fd = os.open(self.config.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            p.unlink(missing_ok=True)
+
+    def profile(self, user, inbound):
+        template = self.base / "client-uri.txt"
+        if not template.is_file() or template.stat().st_uid != 0 or template.stat().st_mode & 0o077:
+            fail("Missing or unsafe root-only client-uri.txt")
+        u = urlsplit(template.read_text().strip())
+        if u.scheme != "vless" or not u.hostname or not u.port:
+            fail("Invalid client URI template")
+        host = u.netloc.rsplit("@", 1)[-1]
+        params = dict(parse_qsl(u.query))
+        params["path"] = inbound["streamSettings"]["xhttpSettings"]["path"]
+        return urlunsplit(u._replace(netloc=user["id"] + "@" + host,
+                                    query=urlencode(params),
+                                    fragment=socket.gethostname() + "-" + user["email"]))
+
+    def verify(self, expected):
+        if self.runtime_users() != expected:
+            raise RuntimeError("runtime/config mismatch")
+
+    def execute(self, command, name=None):
+        config = json.loads(self.config.read_text())
+        inbound = next(i for i in config["inbounds"] if i.get("tag") == TAG)
+        clients = inbound["settings"]["clients"]
+        users = {u["email"]: u for u in clients}
+        if len(users) != len(clients) or self.runtime_users() != set(users):
+            fail("Runtime/config mismatch. Reconcile via controlled service restart first.")
+        if command == "list":
+            for email in sorted(users):
+                print(email)
+            print(f"Total: {len(users)}")
+            return
+        if command == "show":
+            if name not in users:
+                fail("User not found")
+            print(self.profile(users[name], inbound))
+            return
+        if command == "add":
+            if name in users:
+                fail("User already exists")
+            user = {"id": str(uuid.uuid4()), "email": name}
+            uri = self.profile(user, inbound)
+            delta = copy.deepcopy(inbound)
+            delta["settings"]["clients"] = [user]
+            p = self.write_candidate({"inbounds": [delta]})
+            try:
+                clients.append(user)
+                self.persist(config)
+                self.apply_runtime("adu", MOUNT + "/" + p.name,
+                                   expected=set(users) | {name})
+            finally:
+                p.unlink(missing_ok=True)
+            print(uri)
+        elif command == "revoke":
+            if name not in users:
+                fail("User not found")
+            clients.remove(users[name])
+            self.persist(config)
+            self.apply_runtime("rmu", "-tag=" + TAG, name,
+                               expected=set(users) - {name})
+            print("Revoked:", name)
+
+    def apply_runtime(self, command, *args, expected):
+        try:
+            self.api(command, *args)
+            self.verify(expected)
+        except Exception:
+            fail("Persistent state saved; runtime update NOT confirmed. "
+                 "A revoked client may still have access. Do not repeat blindly; "
+                 "perform controlled service restart and verify vpn-user list.")
+
+
+def main():
+    if os.geteuid() != 0:
+        fail("Run as root")
+    os.umask(0o077)
+    args = sys.argv[1:]
+    if (not args or args[0] not in ("add", "list", "show", "revoke")
+            or (args[0] == "list" and len(args) != 1)
+            or (args[0] != "list" and (len(args) != 2 or not re.fullmatch(
+                r"[a-z0-9][a-z0-9._-]{0,63}", args[1])))):
+        fail("Usage: vpn-user add|list|show|revoke [name]")
+    base, config, container, role = layout()
+    with open(base / ".vpn-user.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            Users(base, config, container, role).execute(args[0], *args[1:])
+        except Exception as e:
+            fail(type(e).__name__ + ". Check runtime and persistent state.")
+
+
+if __name__ == "__main__":
+    main()

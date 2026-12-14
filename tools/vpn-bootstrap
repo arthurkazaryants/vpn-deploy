@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# Fresh Ubuntu VPS preparation. No automatic SSH/firewall changes or reboot.
+set -euo pipefail
+umask 077
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+usage() { echo 'Usage: vpn-bootstrap --role standalone|gateway --bind-address IP [--port 443]'; }
+ROLE= ADDRESS= PORT=443
+while (($#)); do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --role|--bind-address|--port)
+            (($# >= 2)) && [[ "$2" != --* ]] || fail "missing value for $1"
+            case "$1" in
+                --role) ROLE=$2 ;;
+                --bind-address) ADDRESS=$2 ;;
+                --port) PORT=$2 ;;
+            esac
+            shift 2 ;;
+        *) fail "unknown option: $1" ;;
+    esac
+done
+[[ "$ROLE" == standalone || "$ROLE" == gateway ]] || fail 'specify --role standalone or gateway'
+[[ -n "$ADDRESS" ]] || fail 'specify --bind-address'
+[[ "$PORT" =~ ^[0-9]{1,5}$ ]] && ((10#$PORT >= 1 && 10#$PORT <= 65535)) || fail 'invalid TCP port'
+PORT=$((10#$PORT))
+[[ $EUID == 0 ]] || fail 'run as root on a new VPS'
+REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+[[ -f "$REPO/tools/vpn-deploy" && -f "$REPO/poc/mosdns/image.lock" ]] || fail 'run from the trusted toolkit checkout'
+. /etc/os-release
+[[ "$ID" == ubuntu && ( "$VERSION_ID" == 24.04 || "$VERSION_ID" == 26.04 ) && $(uname -m) == x86_64 ]] || fail 'Ubuntu 24.04/26.04 LTS amd64 required'
+[[ -d /run/systemd/system ]] || fail 'running systemd required'
+python3 - "$ADDRESS" <<'PY'
+import ipaddress, sys
+try:
+    ip = ipaddress.IPv4Address(sys.argv[1])
+    if ip.is_unspecified or ip.is_multicast:
+        raise ValueError()
+except ValueError:
+    sys.exit('ERROR: invalid local IPv4 address')
+PY
+for p in /opt/xray /opt/xray-test /etc/systemd/system/ru-vpn-mosdns.service /usr/local/sbin/vpn-user /usr/local/sbin/vpn-domain /usr/local/sbin/vpn-doh-check /usr/local/sbin/vpn-check; do
+    [[ ! -e "$p" && ! -L "$p" ]] || fail 'existing VPN layout or tool; use a clean VPS'
+done
+[[ -z ${DOCKER_CONTEXT:-} && -z ${DOCKER_HOST:-} && -z ${DOCKER_TLS_VERIFY:-} ]] || fail 'unset Docker remote/context overrides'
+if command -v docker >/dev/null; then
+    context=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+    [[ "$context" == unix:///var/run/docker.sock || "$context" == unix:///run/docker.sock ]] || fail 'local Docker context required'
+    security=$(docker info --format '{{json .SecurityOptions}}')
+    [[ "$security" != *userns* && "$security" != *rootless* ]] || fail 'rootful Docker without UID remap required'
+    containers=$(docker ps -aq)
+    [[ -z "$containers" ]] || fail 'existing Docker containers; use a clean VPS'
+else
+    for p in /var/lib/docker /var/lib/containerd; do
+        [[ ! -d "$p" || -z $(ls -A -- "$p") ]] || fail 'existing container runtime data; review manually'
+    done
+fi
+for pkg in docker.io docker-compose docker-compose-v2 docker-doc docker-buildx podman-docker containerd runc; do
+    if [[ $(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true) == 'install ok installed' ]]; then
+        fail "conflicting package $pkg; review manually"
+    fi
+done
+PIN=$(<"$REPO/poc/mosdns/image.lock")
+XRAY=$(python3 -B - "$REPO/production/ru-vpn-deploy.py" "$PIN" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location('deploy', sys.argv[1])
+d = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(d)
+if d.PIN != sys.argv[2]:
+    sys.exit('ERROR: Mosdns pin differs between deployment and image.lock')
+print(d.XRAY)
+PY
+)
+WORK=$(mktemp -d)
+trap 'rm -rf -- "$WORK"' EXIT
+same_or_install() {
+    local src=$1 dst=$2 mode=$3
+    [[ ! -L "$dst" ]] || fail "unexpected symlink: $dst"
+    if [[ -e "$dst" ]]; then
+        cmp -s "$src" "$dst" || fail "different existing file: $dst"
+    else
+        install -o root -g root -m "$mode" "$src" "$dst"
+    fi
+}
+SOURCE=/etc/apt/sources.list.d/docker.sources
+KEY=/etc/apt/keyrings/docker.asc
+for p in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+    [[ -f "$p" && "$p" != "$SOURCE" ]] || continue
+    if grep -Eq '^[[:space:]]*[^#].*download\.docker\.com' "$p"; then
+        fail 'another Docker APT source exists; review manually'
+    fi
+done
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+apt-get update
+apt-get -y -o Dpkg::Options::=--force-confold upgrade
+apt-get -y install ca-certificates curl gnupg git iproute2 nftables util-linux ufw unattended-upgrades
+cat >"$WORK/docker.sources" <<APT
+Types: deb
+URIs: https://download.docker.com/linux/ubuntu
+Suites: ${UBUNTU_CODENAME:-$VERSION_CODENAME}
+Components: stable
+Architectures: amd64
+Signed-By: $KEY
+APT
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL --proto '=https' https://download.docker.com/linux/ubuntu/gpg -o "$WORK/docker.asc"
+fingerprint() { gpg --batch --show-keys --with-colons "$1" | awk -F: '$1=="pub" {primary=1} $1=="fpr" && primary {print $10; primary=0}'; }
+FINGERPRINT=$(fingerprint "$WORK/docker.asc")
+[[ "$FINGERPRINT" == 9DC858229FC7DD38854AE2D88D81803C0EBFCD88 ]] || fail 'unexpected Docker signing key fingerprint'
+if [[ -e "$KEY" ]]; then
+    [[ ! -L "$KEY" && $(fingerprint "$KEY") == "$FINGERPRINT" ]] || fail 'existing Docker signing key differs'
+else
+    same_or_install "$WORK/docker.asc" "$KEY" 0644
+fi
+same_or_install "$WORK/docker.sources" "$SOURCE" 0644
+apt-get update
+apt-get -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+systemctl enable --now docker.service
+containers=$(docker ps -aq)
+[[ -z "$containers" ]] || fail 'unexpected Docker containers after setup'
+if [[ $(awk '$1=="MemTotal:" {print $2}' /proc/meminfo) -lt 1048576 && $(awk '$1=="SwapTotal:" {print $2}' /proc/meminfo) -eq 0 ]]; then
+    [[ ! -e /swapfile && ! -L /swapfile ]] || fail 'inactive existing swapfile; review manually'
+    ! grep -Eq '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab || fail 'existing swapfile fstab entry; review manually'
+    [[ $(df -Pk / | awk 'END {print $4}') -ge 3145728 ]] || fail 'not enough disk for 1 GiB swap and reserve'
+    fallocate -l 1G /swapfile
+    chmod 0600 /swapfile
+    mkswap /swapfile
+    swapon /swapfile
+    printf '/swapfile none swap sw 0 0\n' >> /etc/fstab
+fi
+install -d -m 0755 /etc/systemd/journald.conf.d
+cat >"$WORK/journal" <<'JOURNAL'
+[Journal]
+SystemMaxUse=200M
+SystemKeepFree=1G
+MaxRetentionSec=30day
+JOURNAL
+if [[ ! -e /etc/systemd/journald.conf.d/10-limits.conf ]]; then
+    same_or_install "$WORK/journal" /etc/systemd/journald.conf.d/10-limits.conf 0644
+    systemctl restart systemd-journald.service
+else
+    same_or_install "$WORK/journal" /etc/systemd/journald.conf.d/10-limits.conf 0644
+fi
+cat >"$WORK/auto-upgrades" <<'APT'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT
+auto_enabled() {
+    local config
+    config=$(apt-config dump)
+    grep -Fxq 'APT::Periodic::Update-Package-Lists "1";' <<<"$config" &&
+        grep -Fxq 'APT::Periodic::Unattended-Upgrade "1";' <<<"$config"
+}
+if ! auto_enabled; then
+    same_or_install "$WORK/auto-upgrades" /etc/apt/apt.conf.d/20auto-upgrades 0644
+fi
+auto_enabled || fail 'APT periodic updates not enabled in effective configuration'
+systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
+apt-get check
+[[ -z $(dpkg --audit) ]] || fail 'dpkg audit reports incomplete packages'
+docker pull --platform linux/amd64 "$XRAY"
+if [[ "$ROLE" == gateway ]]; then
+    if ! docker image inspect "$PIN" >/dev/null 2>&1; then
+        bash "$REPO/poc/mosdns/build-local.sh"
+    fi
+    [[ $(docker image inspect -f '{{.Id}} {{.Os}}/{{.Architecture}} {{.Config.User}}' "$PIN") == "$PIN linux/amd64 65531:65532" ]] || fail 'Mosdns image does not match accepted pin/platform/UID'
+fi
+python3 "$REPO/tools/vpn-deploy" check --role "$ROLE" --bind-address "$ADDRESS" --port "$PORT"
+echo 'Host dependencies ready. SSH/firewall are NOT configured by bootstrap.'
+echo 'Before exposing the VPN port, complete the SSH and firewall checks in the toolkit README.'
+if [[ -e /var/run/reboot-required ]]; then
+    echo 'OS reboot required: reboot through an approved window and verify SSH before install. No automatic reboot.'
+fi

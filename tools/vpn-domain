@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Gateway domain exceptions; both policies change while the pair is stopped."""
+import fcntl
+import importlib.util
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+REQUIRED = {"domain:ru", "domain:xn--p1ai"}
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def suffix(name):
+    name = name.removesuffix(".")
+    labels = name.split(".")
+    try:
+        labels = [part.encode("idna").decode("ascii").lower() for part in labels]
+    except UnicodeError:
+        raise RuntimeError("invalid domain") from None
+    name = ".".join(labels)
+    require(len(name) <= 253 and all(re.fullmatch(
+        r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in labels),
+        "invalid domain")
+    return "domain:" + name
+
+
+def matcher(value):
+    require(isinstance(value, str) and value.startswith("domain:"),
+            "unsupported direct domain matcher")
+    return suffix(value[7:])
+
+
+def policy(cfg, text):
+    rules = [r for r in cfg["routing"]["rules"]
+             if r.get("outboundTag") == "direct" and "domain" in r]
+    require(len(rules) == 1, "expected one direct domain rule; review manually")
+    rule = rules[0]
+    require(set(rule) == {"type", "inboundTag", "domain", "outboundTag"}
+            and rule["type"] == "field" and rule["inboundTag"] == ["vless-in"]
+            and isinstance(rule["domain"], list), "unsupported direct domain rule")
+    domains = {matcher(v) for v in rule["domain"]}
+    require(domains == {matcher(v) for v in text.splitlines()} and REQUIRED <= domains,
+            "Xray/Mosdns policy mismatch or required suffix missing")
+    return rule, domains
+
+
+def edit(cfg, text, command, name):
+    rule, domains = policy(cfg, text)
+    if command == "rollback":
+        target = {matcher(v) for v in name}
+        require(REQUIRED <= target, "built-in suffix missing in backup")
+        if target == domains:
+            return None
+        rule["domain"] = [v for v in rule["domain"] if matcher(v) in target]
+        rule["domain"].extend(sorted(target - domains))
+        return (json.dumps(cfg, indent=2) + "\n").encode(), ("\n".join(sorted(target)) + "\n").encode()
+    value = suffix(name)
+    if command == "add":
+        if value in domains:
+            return None
+        rule["domain"].append(value)
+        domains.add(value)
+    elif command == "remove":
+        require(value not in REQUIRED, "built-in suffix cannot be removed")
+        if value not in domains:
+            return None
+        rule["domain"] = [v for v in rule["domain"] if matcher(v) != value]
+        domains.remove(value)
+    else:
+        raise RuntimeError("unsupported domain operation")
+    return (json.dumps(cfg, indent=2) + "\n").encode(), ("\n".join(sorted(domains)) + "\n").encode()
+
+
+def stage(path, data):
+    st = path.stat()
+    fd, name = tempfile.mkstemp(prefix=".vpn-domain-", suffix=".json" if path.suffix == ".json" else ".txt", dir=path.parent)
+    p = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchown(f.fileno(), st.st_uid, st.st_gid)
+            os.fchmod(f.fileno(), stat.S_IMODE(st.st_mode))
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        return p
+    except BaseException:
+        p.unlink(missing_ok=True)
+        raise
+
+
+def replace(src, dst):
+    os.replace(src, dst)
+    fd = os.open(dst.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def restart(d):
+    d.run("systemctl", "start", d.UNIT, timeout=150)
+    d.wait_pair("production")
+
+
+def execute(d, command, name=None, identity=None):
+    paths = [d.BASE / "xray-config/vless.json", d.BASE / "ru-domains.txt"]
+    failed_write = False
+    with open(d.ROOT / ".vpn-user.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        original = [p.read_bytes() for p in paths]
+        cfg, text = json.loads(original[0]), original[1].decode()
+        if command == "list":
+            _, domains = policy(cfg, text)
+            for v in sorted(domains):
+                print(v[7:])
+            return
+        if command == "rollback":
+            inbound = next(i for i in cfg["inbounds"] if i.get("tag") == "vless-in")
+            require(identity is not None and inbound["streamSettings"] == identity,
+                    "backup identity differs from current Gateway; rollback refused")
+        updated = edit(cfg, text, command, name)
+        if updated is None:
+            print("No change")
+            return
+        require(d.out("systemctl", "show", d.UNIT, "-p", "ActiveState", "--value") == "active",
+                "Gateway must be active; no changes made")
+        staged = []
+        try:
+            for path, data in zip(paths, updated):
+                staged.append(stage(path, data))
+            d.validate_production(config_path=staged[0], domains_path=staged[1])
+            print("Applying domain policy: VPN will be briefly unavailable.", flush=True)
+            d.run("systemctl", "stop", d.UNIT, timeout=90)
+            require(d.out("systemctl", "show", d.UNIT, "-p", "ActiveState", "--value") == "inactive"
+                    and not any(d.lookup(n) for n in d.names("production")),
+                    "Gateway not fully stopped; files unchanged; check unit")
+            try:
+                for src, dst in zip(staged, paths):
+                    replace(src, dst)
+            except Exception:
+                # Restore both originals under the same lock; no later client edits can be lost.
+                try:
+                    for path, data in zip(paths, original):
+                        p = stage(path, data)
+                        try:
+                            replace(p, path)
+                        finally:
+                            p.unlink(missing_ok=True)
+                except Exception:
+                    raise RuntimeError("policy write AND recovery failed; leave Gateway stopped; reconcile files") from None
+                failed_write = True
+        finally:
+            for p in staged:
+                p.unlink(missing_ok=True)
+    # The supervisor takes this same lock during startup. Release before starting it.
+    try:
+        restart(d)
+    except Exception:
+        raise RuntimeError("Gateway startup NOT confirmed; check systemd and persistent policy; do not retry blindly") from None
+    if failed_write:
+        raise RuntimeError("policy write failed; original files restored and Gateway restarted")
+    print("Domain policy updated; guarded pair ready. Client traffic check still required.")
+
+
+def main():
+    require(os.geteuid() == 0, "root required")
+    os.umask(0o077)
+    args = sys.argv[1:]
+    require(args == ["list"] or (len(args) == 2 and args[0] in ("add", "remove")),
+            "Usage: vpn-domain list | add|remove DOMAIN")
+    path = Path("/opt/xray/.mosdns-deploy/deploy.py")
+    require(path.is_file(), "Gateway toolkit required")
+    spec = importlib.util.spec_from_file_location("gateway_deploy", path)
+    d = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(d)
+    execute(d, *args[:2])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as e:
+        sys.exit("ERROR: " + str(e))
+    except Exception as e:
+        sys.exit("ERROR: " + type(e).__name__ + "; check service and persistent policy")

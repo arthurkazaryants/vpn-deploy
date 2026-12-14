@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Fresh-node installation from trusted local Xray identity/configuration."""
+import argparse
+import importlib.util
+import ipaddress
+import json
+import os
+import platform
+import shutil
+import socket
+import stat
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+REPO = Path(__file__).resolve().parents[1]
+MOUNT = "/usr/local/etc/xray"
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def private_file(path):
+    path = Path(path)
+    st = path.stat()
+    require(not path.is_symlink() and stat.S_ISREG(st.st_mode)
+            and st.st_uid == 0 and not st.st_mode & 0o077,
+            "input must be a root-owned regular file, mode 0600 or stricter")
+    require(not path.resolve().is_relative_to(REPO),
+            "private inputs must be outside the repository")
+    return path.read_text()
+
+
+def base_config(cfg):
+    inbounds = cfg["inbounds"]
+    vless = [i for i in inbounds if i.get("tag") == "vless-in"]
+    require(len(vless) == 1 and vless[0].get("protocol") == "vless",
+            "expected one vless-in inbound")
+    v = vless[0]
+    require(v.get("port") == 8443 and v.get("listen", "0.0.0.0") == "0.0.0.0",
+            "expected IPv4 VLESS listener on container port 8443")
+    stream = v["streamSettings"]
+    require(stream.get("network") == "xhttp" and stream.get("security") == "reality",
+            "expected XHTTP/REALITY baseline")
+    require(all(i.get("listen") in ("127.0.0.1", "::1")
+                for i in inbounds if i is not v),
+            "secondary inbounds must be loopback only")
+    require(not cfg.get("log", {}).get("access") or cfg["log"]["access"] == "none",
+            "file access logging unsupported")
+    require(not cfg.get("log", {}).get("error") or cfg["log"]["error"] == "none",
+            "file error logging unsupported")
+    require(cfg.get("api", {}).get("tag") and
+            "HandlerService" in cfg["api"].get("services", []),
+            "expected client management API")
+    api_listen = cfg["api"].get("listen")
+    require(api_listen in (None, "", "127.0.0.1:10085") and
+            (api_listen == "127.0.0.1:10085" or any(
+                i.get("listen") == "127.0.0.1" and i.get("port") == 10085
+                for i in inbounds)),
+            "expected loopback management API on port 10085")
+    clients = v["settings"]["clients"]
+    names = [u["email"] for u in clients]
+    require(len(names) == len(set(names)), "duplicate client names")
+    return v
+
+
+def compose_config(d, address, port, gateway):
+    root = d.ROOT
+    config = d.BASE / "xray-config" if gateway else root / "config"
+    empty = d.BASE / "empty" if gateway else root / "empty"
+    svc = {
+        "image": d.XRAY, "container_name": "xray",
+        "user": "65532:65532", "read_only": True, "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges:true"], "pull_policy": "never",
+        "restart": "no" if gateway else "unless-stopped",
+        "command": ["run", "-config", MOUNT + "/vless.json"],
+        "ports": [f"{address}:{port}:8443/tcp"],
+        "volumes": [{"type": "bind", "source": str(src), "target": dst,
+                     "read_only": True} for src, dst in (
+                         (config, MOUNT), (empty, "/var/log/xray"))],
+        "logging": {"driver": "local", "options": {"max-size": "5m", "max-file": "2"}}
+    }
+    if gateway:
+        svc["labels"] = {d.LABEL: "production"}
+    return {"name": "xray", "services": {"xray": svc}}
+
+
+def validate_xray(d, config, empty):
+    d.run("docker", "run", "--rm", "--pull=never", "--network", "none",
+          "--user", "65532:65532", "--cap-drop", "ALL",
+          "--security-opt", "no-new-privileges:true", "--read-only",
+          "--memory", "128m", "--pids-limit", "100",
+          "--mount", f"type=bind,src={config},dst={MOUNT},readonly",
+          "--mount", f"type=bind,src={empty},dst=/var/log/xray,readonly",
+          d.XRAY, "run", "-test", "-config", MOUNT + "/vless.json")
+
+
+def endpoint(address, port):
+    address = ipaddress.IPv4Address(address)
+    require(not address.is_unspecified and not address.is_multicast,
+            "specify a concrete IPv4 bind address")
+    require(1 <= port <= 65535, "invalid published port")
+    return address
+
+
+def host_environment(d, gateway, address, port):
+    release = platform.freedesktop_os_release()
+    require(platform.system() == "Linux" and platform.machine() == "x86_64"
+            and release.get("ID") == "ubuntu"
+            and release.get("VERSION_ID") in ("24.04", "26.04"),
+            "supported environment: Ubuntu 24.04/26.04 LTS on amd64")
+    require(sys.version_info >= (3, 10), "Python 3.10 or newer required")
+    tools = ["docker", "systemctl", "ip", "curl"]
+    if gateway:
+        tools += ["nft", "nsenter", "ss", "systemd-notify"]
+    missing = [name for name in tools if not shutil.which(name)]
+    require(not missing, "missing host dependencies: " + ", ".join(missing))
+    require(Path("/run/systemd/system").is_dir(), "systemd must be running")
+    require(d.run("systemctl", "is-active", "docker.service",
+                  check=False).stdout.strip() == "active", "Docker service is not active")
+    require(d.run("systemctl", "is-enabled", "docker.service",
+                  check=False).stdout.strip() == "enabled",
+            "Docker service must be enabled for automatic recovery after reboot")
+    local_sockets = {"unix:///var/run/docker.sock", "unix:///run/docker.sock"}
+    require(not os.environ.get("DOCKER_HOST") or
+            os.environ["DOCKER_HOST"] in local_sockets,
+            "remote Docker host is not supported")
+    require(d.out("docker", "context", "inspect", "--format",
+                  "{{.Endpoints.docker.Host}}") in local_sockets,
+            "active Docker context must use the local daemon")
+    require("HTTP2" in d.out("curl", "--version").split(),
+            "curl must support HTTP/2 for vpn-doh-check")
+    print("PASS: OS, architecture, systemd, local Docker and host tools")
+    info = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        key, _, val = line.partition(":")
+        if key in ("MemTotal", "MemAvailable", "SwapTotal"):
+            info[key] = int(val.split()[0]) // 1024
+    free_mib = shutil.disk_usage(d.ROOT.parent).free // (1024 * 1024)
+    print("Resources: RAM={MemTotal} MiB, available={MemAvailable} MiB, "
+          "swap={SwapTotal} MiB, free /opt={free} MiB".format(**info, free=free_mib))
+    if info["MemTotal"] < 1024 and not info["SwapTotal"]:
+        print("WARN: low RAM and no swap; review host preparation before deployment")
+    if address is not None:
+        addresses = {item["local"] for interface in json.loads(
+            d.out("ip", "-j", "-4", "address", "show"))
+            for item in interface.get("addr_info", []) if item.get("family") == "inet"}
+        require(str(address) in addresses, "bind IPv4 address is not assigned to this host")
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind((str(address), port))
+        except OSError:
+            raise RuntimeError("requested TCP bind address/port unavailable") from None
+        # Docker can publish ports without a userspace listening socket.
+        ids = d.out("docker", "ps", "-q").split()
+        for cid in ids:
+            live = d.inspect(cid)
+            for container_port, bindings in (live["NetworkSettings"].get("Ports") or {}).items():
+                if not container_port.endswith("/tcp"):
+                    continue
+                for binding in bindings or []:
+                    require(not (binding.get("HostPort") == str(port) and
+                                 binding.get("HostIp") in ("", "0.0.0.0", "::", str(address))),
+                            "requested TCP port already published by Docker")
+        print("PASS: requested local IPv4/TCP endpoint is available")
+    print("NOTE: host/provider firewall and external reachability require independent verification")
+
+
+def preflight(d, gateway, commands, address=None, port=443):
+    require(not d.ROOT.exists() and not d.ROOT.is_symlink()
+            and not d.ROOT.with_name("xray-test").exists()
+            and not d.ROOT.with_name("xray-test").is_symlink(),
+            "existing VPN layout; install is clean-host only")
+    require(not d.UNIT_PATH.exists() and not d.UNIT_PATH.is_symlink(),
+            "existing Gateway unit")
+    host_environment(d, gateway, address, port)
+    require(d.run("systemctl", "show", d.UNIT, "-p", "LoadState", "--value",
+                  check=False).stdout.strip() == "not-found",
+            "existing or unknown Gateway unit")
+    require(not any(d.lookup(n) for n in ("xray", "xray-test", "mosdns",
+                "xray-mosdns-candidate", "mosdns-candidate",
+                "amnezia-xray", "amnezia-awg2")),
+            "existing VPN containers")
+    require(all(not p.exists() and not p.is_symlink() for p in commands),
+            "existing VPN tools; refusing overwrite")
+    require(d.run("docker", "network", "inspect", "xray_default",
+                  check=False).returncode != 0, "existing Compose network")
+    sec = d.out("docker", "info", "--format", "{{json .SecurityOptions}}")
+    require("userns" not in sec and "rootless" not in sec, "unsupported Docker UID mapping")
+    d.run("docker", "compose", "version")
+    d.run("docker", "image", "inspect", d.XRAY)
+    if gateway:
+        require(d.out("docker", "image", "inspect", "-f", "{{.Id}}", d.PIN) == d.PIN,
+                "accepted Mosdns image not available")
+        require((REPO / "poc/mosdns/image.lock").read_text().strip() == d.PIN,
+                "repository Mosdns pin changed")
+    print("PASS: Compose, image pins and no conflicting VPN layout")
+
+
+def install(d, args, payload=None):
+    require(os.geteuid() == 0, "root required")
+    address = endpoint(args.bind_address, args.port)
+    gateway = args.role == "gateway"
+    names = ["vpn-user", "vpn-doh-check", "vpn-check"] + (["vpn-domain"] if gateway else [])
+    commands = [Path("/usr/local/sbin") / name for name in names]
+    preflight(d, gateway, commands, address, args.port)
+    if payload is not None:
+        cfg, template = payload["config"], payload["template"]
+    elif args.config is not None or args.client_template is not None:
+        require(args.config is not None and args.client_template is not None,
+                "supply both --config and --client-template, or neither")
+        require(args.relay_uri_file is None and args.client_host is None and args.client_name == "owner",
+                "generation options are not applicable to imported configuration")
+        cfg = json.loads(private_file(args.config))
+        template = private_file(args.client_template).strip()
+    else:
+        import vpn_identity
+        relay = private_file(args.relay_uri_file) if args.relay_uri_file else None
+        cfg, template = vpn_identity.generate(d, args.role, args.client_host or str(address),
+                                              args.port, args.client_name, relay)
+    base_config(cfg)
+    uri = urlsplit(template)
+    require(uri.scheme == "vless" and uri.hostname and uri.port == args.port,
+            "client template must use the published port")
+    if gateway:
+        if payload is None:
+            cfg, domains = d.gateway_config(cfg)
+        else:
+            domains = d.domain_policy(payload["domains"])
+    else:
+        require({o.get("tag") for o in cfg["outbounds"]} == {"direct", "blocked"},
+                "Standalone requires only direct/blocked outbounds")
+    d.ROOT.mkdir(mode=0o700)
+    # Keep identity and working config outside the repository.
+    d.write(d.ROOT / "client-uri.txt", template + "\n")
+    config = d.BASE / "xray-config" if gateway else d.ROOT / "config"
+    empty = d.BASE / "empty" if gateway else d.ROOT / "empty"
+    if gateway:
+        d.BASE.mkdir(mode=0o700)
+    config.mkdir(mode=0o750)
+    os.chown(config, 0, 65532)
+    config.chmod(0o750)
+    empty.mkdir(mode=0o555)
+    empty.chmod(0o555)
+    d.write(config / "vless.json", cfg, 0o640, 65532)
+    compose = d.BASE / "production.json" if gateway else d.ROOT / "compose.yaml"
+    d.write(compose, compose_config(d, str(address), args.port, gateway))
+    d.compose(compose, "config", "--quiet")
+    if gateway:
+        d.write(d.BASE / "mosdns.json", json.loads(
+            (REPO / "poc/mosdns/config.yaml").read_text()), 0o640, 65532)
+        d.write(d.BASE / "ru-domains.txt", "\n".join(sorted(domains)) + "\n", 0o640, 65532)
+        shutil.copyfile(REPO / "production/ru-vpn-deploy.py", d.BASE / "deploy.py")
+        (d.BASE / "deploy.py").chmod(0o700)
+        d.validate_production()
+        # No intermediate unguarded public Xray service on a fresh Gateway.
+        d.write(d.UNIT_PATH, d.unit_text(), 0o644)
+        d.run("systemctl", "daemon-reload")
+        try:
+            d.run("systemctl", "enable", "--now", d.UNIT, timeout=150)
+            d.wait_pair("production")
+        except Exception:
+            d.run("systemctl", "disable", "--now", d.UNIT, check=False, timeout=90)
+            raise RuntimeError("Gateway startup failed; inspect retained private files and unit") from None
+    else:
+        validate_xray(d, config, empty)
+        try:
+            d.compose(compose, "up", "-d", "--no-deps", "xray")
+            live = d.inspect("xray")
+            require(live["State"]["Running"] and live["Config"]["Image"] == d.XRAY,
+                    "Standalone Xray not running")
+        except Exception:
+            d.compose(compose, "stop", "xray")
+            raise
+    for name, dest in zip(names, commands):
+        with dest.open("xb") as output:
+            output.write((REPO / "tools" / name).read_bytes())
+        dest.chmod(0o700)
+    print("Installed; real client and runtime acceptance still required.")
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    subs = parser.add_subparsers(dest="command", required=True)
+    p = subs.add_parser("install")
+    p.add_argument("--config", type=Path)
+    p.add_argument("--client-template", type=Path)
+    p.add_argument("--relay-uri-file", type=Path)
+    p.add_argument("--client-host")
+    p.add_argument("--client-name", default="owner")
+    check = subs.add_parser("check")
+    for command in (p, check):
+        command.add_argument("--role", choices=("standalone", "gateway"), required=True)
+        command.add_argument("--bind-address", required=True)
+        command.add_argument("--port", type=int, default=443)
+    backup = subs.add_parser("backup")
+    backup.add_argument("file", type=Path)
+    backup.add_argument("--client-template", type=Path)
+    restore = subs.add_parser("restore")
+    restore.add_argument("file", type=Path)
+    restore.add_argument("--bind-address", required=True)
+    restore.add_argument("--client-host")
+    restore.add_argument("--confirm-restore", action="store_true")
+    rollback = subs.add_parser("rollback")
+    rollback.add_argument("file", type=Path)
+    rollback.add_argument("--confirm-rollback", action="store_true")
+    args = parser.parse_args()
+    spec = importlib.util.spec_from_file_location("gateway_deploy",
+        REPO / "production/ru-vpn-deploy.py")
+    d = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(d)
+    if args.command == "check":
+        require(os.geteuid() == 0, "root required")
+        gateway = args.role == "gateway"
+        names = ["vpn-user", "vpn-doh-check", "vpn-check"] + (["vpn-domain"] if gateway else [])
+        preflight(d, gateway, [Path("/usr/local/sbin") / name for name in names],
+                  endpoint(args.bind_address, args.port), args.port)
+        print("READY: host preflight passed; private configuration is validated during install")
+    elif args.command == "install":
+        install(d, args)
+    else:
+        import vpn_recovery
+        vpn_recovery.execute(d, sys.modules[__name__], args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        # Never print input values or raw Docker/config exceptions.
+        sys.exit("ERROR: " + (str(e) if isinstance(e, RuntimeError)
+                             else type(e).__name__) + "; inspect local state")
