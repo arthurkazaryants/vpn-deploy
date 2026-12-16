@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Dedicated clean IPv4 VPN host. Do not use on unrelated container workloads.
+set -euo pipefail
+umask 077
+fail() { echo "STOP: $*" >&2; exit 1; }
+[[ $EUID == 0 && $# == 4 ]] || fail "usage: vpn-firewall host|docker|check SSH_PORT BIND_IPV4 VPN_PORT"
+ACTION=$1 SSH_PORT=$2 IP=$3 PORT=$4
+for p in "$SSH_PORT" "$PORT"; do
+    [[ $p =~ ^[0-9]{1,5}$ ]] && ((10#$p >= 1 && 10#$p <= 65535)) || fail "invalid port"
+done
+SSH_PORT=$((10#$SSH_PORT)); PORT=$((10#$PORT))
+[[ $SSH_PORT != "$PORT" ]] || fail "SSH and VPN ports must differ"
+IFACE=$(ip -o -4 addr show | awk -v ip="$IP" '{split($4,a,"/"); if(a[1]==ip) print $2}')
+[[ $IFACE =~ ^[A-Za-z0-9_.:-]+$ && $IFACE != lo ]] || fail "expected one external interface with local IPv4"
+export LC_ALL=C
+host_check() {
+    local status
+    status=$(ufw status verbose)
+    grep -Fxq 'Status: active' <<< "$status" || return 1
+    grep -Fq 'Default: deny (incoming), allow (outgoing), deny (routed)' <<< "$status" || return 1
+    grep -Eq "^$SSH_PORT/tcp[[:space:]]+ALLOW IN[[:space:]]+Anywhere[[:space:]]*$" <<< "$status" || return 1
+    [[ $(iptables -S INPUT | head -n1) == '-P INPUT DROP' ]] || return 1
+    ss -H -lnt "sport = :$SSH_PORT" | grep -q .
+}
+docker_check() {
+    local rules forward
+    rules=$(iptables -S DOCKER-USER) || return 1
+    [[ $(grep -c '^-A ' <<< "$rules") == 3 ]] || return 1
+    iptables -C DOCKER-USER -i "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN || return 1
+    iptables -C DOCKER-USER -i "$IFACE" -p tcp --dport 8443 -m conntrack --ctorigdst "$IP" --ctorigdstport "$PORT" -j RETURN || return 1
+    iptables -C DOCKER-USER -i "$IFACE" -j DROP || return 1
+    [[ $(grep '^-A ' <<< "$rules" | tail -n1) == "-A DOCKER-USER -i $IFACE -j DROP" ]] || return 1
+    forward=$(iptables -S FORWARD) || return 1
+    awk '/^-A FORWARD -j DOCKER-USER$/{u=NR} /^-A FORWARD -j DOCKER-FORWARD$/{d=NR} END{exit !(u && d && u<d)}' <<< "$forward"
+}
+case "$ACTION" in
+host)
+    apt-get update
+    apt-get install -y ufw
+    ss -H -lnt "sport = :$SSH_PORT" | grep -q . || fail "SSH not listening"
+    ufw allow "$SSH_PORT/tcp"
+    ufw default deny incoming
+    ufw default allow outgoing
+    ufw default deny routed
+    ufw --force enable
+    host_check || fail "host policy check failed; use provider console"
+    ufw status verbose
+    echo "READY: retest SSH from another session"
+    ;;
+docker)
+    host_check || fail "host firewall not ready"
+    [[ -z $(docker ps -aq) ]] || fail "requires clean Docker host"
+    CFG=/etc/ufw/after.rules
+    [[ -f $CFG && ! -L $CFG ]] || fail "unexpected UFW rules file"
+    if grep -q DOCKER-USER "$CFG"; then
+        docker_check || fail "existing persistent Docker rules; inspect"
+    else
+        EXISTING=$(iptables -S DOCKER-USER | grep '^-A ' || true)
+        [[ -z $EXISTING || $EXISTING == '-A DOCKER-USER -j RETURN' ]] || fail "existing custom Docker rules"
+        [[ ! -e $CFG.before-vpn ]] || fail "previous backup exists; inspect"
+        cp -a "$CFG" "$CFG.before-vpn"
+        cat >> "$CFG" <<EOF
+
+# VPN Docker ingress policy
+*filter
+:DOCKER-USER - [0:0]
+-A DOCKER-USER -i $IFACE -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -i $IFACE -p tcp --dport 8443 -m conntrack --ctorigdst $IP --ctorigdstport $PORT -j RETURN
+-A DOCKER-USER -i $IFACE -j DROP
+COMMIT
+EOF
+        if ! iptables-restore --test --noflush < "$CFG" || ! ufw reload || ! docker_check; then
+            cp -a "$CFG.before-vpn" "$CFG"
+            ufw reload || true
+            fail "Docker policy not verified; previous UFW file restored; do not install VPN"
+        fi
+    fi
+    ;;
+check)
+    host_check || fail "host firewall not ready"
+    docker_check || fail "Docker firewall not ready"
+    ;;
+*) fail "unknown action";;
+esac
+if [[ $ACTION != host ]]; then
+    iptables -S DOCKER-USER
+    echo "READY: host and Docker ingress checks passed"
+fi
